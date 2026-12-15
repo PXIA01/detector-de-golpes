@@ -31,7 +31,7 @@ function renderTopo() {
     ? `<span>Olá, ${esc(usuario.name.split(' ')[0])}</span><button class="link" id="sair" type="button">Sair</button>`
     : '<button class="link" data-acao="abrir-login" type="button">Entrar</button>';
   const sair = $('#sair');
-  if (sair) sair.onclick = async () => { await api('/api/auth/logout', { method: 'POST' }); usuario = null; renderTopo(); mostrar('venda'); };
+  if (sair) sair.onclick = async () => { try { await api('/api/auth/logout', { method: 'POST', body: '{}' }); } catch { /* sai mesmo se a rede falhar */ } usuario = null; renderTopo(); mostrar('venda'); };
   ligarAcoes();
 }
 
@@ -72,7 +72,7 @@ async function carregarHistorico() {
     <div class="item">
       <strong>${a.score}/100 — ${esc(a.level)}</strong>
       <div>${esc(a.screenshotName ? 'Captura: ' + a.screenshotName + ' · ' : '')}${esc(a.inputPreview || '')}</div>
-      <div class="meta">${new Date(a.createdAt).toLocaleString('pt-BR')} · usou saldo de ${ROTULOS[a.credit].toLowerCase()}</div>
+      <div class="meta">${new Date(a.createdAt).toLocaleString('pt-BR')} · usou saldo de ${(ROTULOS[a.credit] || 'verificações').toLowerCase()}</div>
       ${a.identifiers && a.identifiers.length ? `<button class="link" data-denunciar="${esc(a.identifiers[0])}" type="button">Denunciar identificador</button>` : ''}
     </div>`).join('') : '<p class="mini">Suas verificações aparecem aqui.</p>';
   $$('#historico [data-denunciar]').forEach((b) => b.onclick = () => denunciar(b.dataset.denunciar));
@@ -80,7 +80,7 @@ async function carregarHistorico() {
 async function carregarDenuncias() {
   const { items } = await api('/api/reports');
   $('#denuncias').innerHTML = items.length ? items.map((r) => `
-    <div class="item"><button class="link" data-remover="${r.id}" type="button">Remover</button>
+    <div class="item"><button class="link" data-remover="${esc(r.id)}" type="button">Remover</button>
       <strong>${esc(r.identifier)}</strong>
       <div class="meta">Denunciado em ${new Date(r.createdAt).toLocaleDateString('pt-BR')}</div>
     </div>`).join('') : '<p class="mini">Nenhuma denúncia ainda.</p>';
@@ -94,7 +94,8 @@ async function denunciar(identifier) {
     await api('/api/reports', { method: 'POST', body: JSON.stringify({ identifier }) });
     await carregarDenuncias();
     alert('Denúncia registrada na sua conta. Se esse identificador aparecer de novo, a nota sobe.');
-  } catch (e) { alert(e.message); }
+    return true;
+  } catch (e) { alert(e.message); return false; }
 }
 
 async function entrarNoApp() {
@@ -106,6 +107,8 @@ function abrirAuth(modo) {
   modoAuth = modo;
   $('#auth-titulo').textContent = modo === 'cadastro' ? 'Criar conta grátis' : 'Entrar na sua conta';
   $('#campo-nome').hidden = modo !== 'cadastro';
+  $('#campo-nome input').required = modo === 'cadastro';
+  $('#form-auth input[name=password]').autocomplete = modo === 'cadastro' ? 'new-password' : 'current-password';
   $('#auth-botao').textContent = modo === 'cadastro' ? 'Criar conta e testar' : 'Entrar';
   $('#auth-alternar-texto').textContent = modo === 'cadastro' ? 'Já tem conta?' : 'Ainda não tem conta?';
   $('#auth-alternar').textContent = modo === 'cadastro' ? 'Entrar' : 'Criar conta grátis';
@@ -142,6 +145,16 @@ $('#form-analise').onsubmit = async (ev) => {
   const dados = Object.fromEntries(new FormData(ev.target));
   const arquivo = $('#campo-captura').files[0];
   const erro = $('#analise-erro'); erro.hidden = true;
+  if (dados.kind === 'screenshot' && !arquivo) {
+    erro.textContent = 'Anexe a captura de tela ou troque o tipo de verificação.';
+    erro.hidden = false; return;
+  }
+  if (!String(dados.text || '').trim()) {
+    erro.textContent = arquivo
+      ? 'Cole também o texto da conversa: a análise usa o texto, a captura fica no seu aparelho.'
+      : 'Cole o link, a mensagem ou o contato suspeito.';
+    erro.hidden = false; return;
+  }
   const botao = ev.target.querySelector('button[type=submit]'); botao.disabled = true;
   try {
     const { analysis, user } = await api('/api/analyze', {
@@ -154,7 +167,7 @@ $('#form-analise').onsubmit = async (ev) => {
       <div class="nota">
         <div class="circulo ${classe}"><b>${analysis.score}</b><small>de 100</small></div>
         <div><h3>${esc(analysis.level)}</h3><p>${esc(analysis.recommendation)}</p>
-        <p class="mini">Usou 1 crédito de ${ROTULOS[analysis.credit].toLowerCase()}. Restam ${usuario.balances[analysis.credit]}.</p></div>
+        <p class="mini">Usou 1 crédito de ${(ROTULOS[analysis.credit] || 'verificações').toLowerCase()}. Restam ${usuario.balances[analysis.credit]}.</p></div>
       </div>
       <h4>Sinais encontrados</h4>
       <ul class="sinais">${analysis.signals.map((s) => `<li>${esc(s.label)}</li>`).join('')}</ul>
@@ -173,8 +186,7 @@ $('#form-analise').onsubmit = async (ev) => {
 $('#form-denuncia').onsubmit = async (ev) => {
   ev.preventDefault();
   const dados = Object.fromEntries(new FormData(ev.target));
-  await denunciar(dados.identifier);
-  ev.target.reset();
+  if (await denunciar(dados.identifier)) ev.target.reset();
 };
 
 $('#botao-vip').onclick = async () => {
@@ -198,6 +210,14 @@ async function tratarRetorno() {
     transaction_nsu: params.get('transaction_nsu'),
     slug: params.get('slug'),
   };
+  if (!corpo.order_nsu) {
+    $('#retorno-titulo').textContent = 'Pedido não identificado';
+    $('#retorno-texto').textContent = 'Abra o Detector logado na conta da compra: se o pagamento foi confirmado, o VIP já estará ativo.';
+    const botao = $('#retorno-botao');
+    botao.hidden = false;
+    botao.onclick = () => { history.replaceState({}, '', '/'); usuario ? entrarNoApp() : abrirAuth('login'); };
+    return true;
+  }
   for (let tentativa = 0; tentativa < 6; tentativa++) {
     try {
       const r = await api('/api/checkout/confirm', { method: 'POST', body: JSON.stringify(corpo) });
@@ -208,6 +228,11 @@ async function tratarRetorno() {
         break;
       }
     } catch (e) {
+      if (e.status === 404) {
+        $('#retorno-titulo').textContent = 'Pedido não encontrado nesta conta';
+        $('#retorno-texto').textContent = 'Entre na mesma conta usada na compra para confirmar o pagamento.';
+        break;
+      }
       if (e.status === 401) {
         $('#retorno-titulo').textContent = 'Faça login para ativar';
         $('#retorno-texto').textContent = 'Entre na mesma conta usada na compra que confirmamos seu pagamento.';

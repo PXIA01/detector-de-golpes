@@ -32,7 +32,7 @@ Testes (sobem um mock da InfinitePay; nenhum pagamento real, nenhuma credencial 
 npm test
 ```
 
-Os testes cobrem: cadastro e saldo inicial 10/5/5, análise consumindo o crédito certo (link/contato/captura), bloqueio ao zerar, criação do checkout com handle e 1490 centavos, webhook com `paid: false` **sem** ativar, webhook com `paid: true` ativando 100/100/100 por 30 dias, webhook duplicado sem recarregar, valor errado sem ativar, histórico/denúncias por conta e expiração do VIP voltando ao Free.
+Os testes cobrem: cadastro e saldo inicial 10/5/5, análise consumindo o crédito certo (link/contato/captura), bloqueio ao zerar, criação do checkout com handle e 1490 centavos, webhook com `paid: false` **sem** ativar, webhook com `paid: true` ativando 100/100/100 por 30 dias, webhook duplicado e simultâneo sem ativar duas vezes, valor errado sem ativar, estorno revogando o VIP, histórico/denúncias por conta, segurança (CSRF, cookie malformado, corpo grande, path traversal), layout achatado com arquivos soltos na raiz e expiração do VIP voltando ao Free.
 
 ## Implantação pública — passo a passo
 
@@ -43,7 +43,7 @@ No app ou na Conta Web da InfinitePay, abra **Configurações do Checkout** e li
 Qualquer uma destas funciona; o app é um processo Node só:
 
 - **Render** (web service): build vazio, start `npm start`. Para o banco JSON sobreviver a reinícios, adicione um **Persistent Disk** e aponte `DATA_FILE` para dentro dele (ex.: `/data/db.json`).
-- **Railway**: deploy da pasta, start `npm start`, adicione um **Volume** e `DATA_FILE` dentro dele.
+- **Railway**: deploy do repositório GitHub, start `npm start`, adicione um **Volume** montado em `/data`, `DATA_FILE=/data/db.json` e `TRUST_PROXY=1`. Netlify e Vercel **não** servem para esta versão: ela é um servidor Node ligado o tempo todo, não página parada nem função temporária.
 - **VPS** (ex.: máquina sua com Docker): `docker build -t detector .` e `docker run -d -p 3000:3000 -v detector-data:/data --env-file .env detector`, com um proxy HTTPS na frente (Caddy ou Nginx + Let's Encrypt).
 
 HTTPS é obrigatório em produção: a InfinitePay precisa alcançar seu webhook e o cookie de sessão ganha a marca `Secure` quando `PUBLIC_URL` começa com `https://`.
@@ -59,6 +59,7 @@ Veja `.env.example`. As essenciais:
 | `SESSION_SECRET` | segredo longo e aleatório, só seu |
 | `PORT` | a hospedagem costuma definir sozinha |
 | `DATA_FILE` | caminho do banco JSON em disco persistente |
+| `TRUST_PROXY` | `1` na Railway/Render (atrás de proxy), para o limite de tentativas enxergar o IP real |
 
 A URL de webhook que a InfinitePay vai chamar é montada automaticamente: **`{PUBLIC_URL}/api/webhooks/infinitepay`**. Não precisa cadastrar em nenhum painel: ela vai em cada link criado.
 
@@ -87,13 +88,19 @@ Quando o volume de clientes crescer, migre para **Postgres**: crie tabelas `user
 
 ```
 server.js            servidor completo (contas, saldo, análise, checkout, webhook)
-public/index.html    página de venda + aplicativo (pt-BR, mobile-first)
-public/styles.css
-public/app.js
+index.html           página de venda + aplicativo (pt-BR, mobile-first)
+styles.css
+app.js
+public/              cópia dos três arquivos acima (layout alternativo)
 test/run-tests.js    testes locais com mock da InfinitePay
 Dockerfile
+.dockerignore
 .env.example
 ```
+
+## Layout dos arquivos (GitHub)
+
+O servidor funciona nos dois layouts: com `index.html`, `app.js` e `styles.css` dentro de `public/` **ou** soltos na raiz do repositório (quando o envio pelo site do GitHub achata as pastas). Só esses três nomes são servidos da raiz — `server.js`, `.env` e o banco nunca são expostos. O zip de entrega já traz os arquivos na raiz, prontos para substituir no repositório.
 
 ## Segurança e honestidade do produto
 

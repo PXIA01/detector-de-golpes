@@ -25,9 +25,17 @@ const CONFIG = {
   apiBase: (process.env.INFINITEPAY_API_BASE || 'https://api.checkout.infinitepay.io').replace(/\/+$/, ''),
   sessionSecret: process.env.SESSION_SECRET || '',
   dataFile: process.env.DATA_FILE || path.join(ROOT, 'data', 'db.json'),
+  // Atrás de proxy confiável (Railway/Render): use TRUST_PROXY=1 para o
+  // rate-limit enxergar o IP real do cliente via X-Forwarded-For.
+  trustProxy: process.env.TRUST_PROXY === '1',
   vipPriceCents: 1490,
   vipDays: 30,
 };
+if (!Number.isInteger(CONFIG.port) || CONFIG.port < 1 || CONFIG.port > 65535) CONFIG.port = 3000;
+if (CONFIG.publicUrl && !/^https?:\/\/[^/\s]+$/.test(CONFIG.publicUrl)) {
+  console.warn('[aviso] PUBLIC_URL inválida (esperado https://dominio, sem caminho):', CONFIG.publicUrl);
+  CONFIG.publicUrl = '';
+}
 if (!CONFIG.sessionSecret) {
   CONFIG.sessionSecret = crypto.randomBytes(32).toString('hex');
   console.warn('[aviso] SESSION_SECRET não definido: sessões serão invalidadas a cada reinício. Defina em produção.');
@@ -45,18 +53,43 @@ let writeQueue = Promise.resolve();
 
 function emptyDb() { return { users: [], sessions: [], orders: [], analyses: [], reports: [] }; }
 function loadDb() {
+  let raw;
+  try { raw = fs.readFileSync(CONFIG.dataFile, 'utf8'); }
+  catch { return emptyDb(); } // primeira execução: arquivo ainda não existe
   try {
-    const raw = fs.readFileSync(CONFIG.dataFile, 'utf8');
     const parsed = JSON.parse(raw);
-    return Object.assign(emptyDb(), parsed);
-  } catch { return emptyDb(); }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('formato inválido');
+    const loaded = emptyDb();
+    for (const key of Object.keys(loaded)) {
+      if (Array.isArray(parsed[key])) loaded[key] = parsed[key];
+    }
+    // Normaliza usuários antigos/incompletos para nunca quebrar saldo/plano.
+    for (const u of loaded.users) {
+      if (!QUOTAS[u.plan]) u.plan = 'free';
+      u.balances = { ...QUOTAS[u.plan], ...(u.balances || {}) };
+      for (const k of Object.keys(QUOTAS.free)) {
+        if (!Number.isFinite(u.balances[k]) || u.balances[k] < 0) u.balances[k] = QUOTAS[u.plan][k];
+      }
+      if (!u.createdAt) u.createdAt = Date.now();
+    }
+    return loaded;
+  } catch (e) {
+    // Banco corrompido: preserva cópia para recuperação manual em vez de
+    // apagar contas/saldos silenciosamente na próxima gravação.
+    const backup = CONFIG.dataFile + '.corrompido-' + Date.now();
+    try { fs.renameSync(CONFIG.dataFile, backup); } catch { /* mantém o original */ }
+    console.error(`[erro] banco ilegível (${e.message}). Cópia preservada em ${backup}; começando vazio.`);
+    return emptyDb();
+  }
 }
 function saveDb() {
   const snapshot = JSON.stringify(db, null, 2);
   writeQueue = writeQueue.then(async () => {
     await fs.promises.mkdir(path.dirname(CONFIG.dataFile), { recursive: true });
     const tmp = CONFIG.dataFile + '.tmp';
-    await fs.promises.writeFile(tmp, snapshot, 'utf8');
+    const handle = await fs.promises.open(tmp, 'w');
+    try { await handle.writeFile(snapshot, 'utf8'); await handle.sync(); }
+    finally { await handle.close(); }
     await fs.promises.rename(tmp, CONFIG.dataFile); // escrita atômica
   }).catch((e) => console.error('[erro] salvar banco:', e.message));
   return writeQueue;
@@ -88,24 +121,38 @@ function applyExpiry(user) {
     user.plan = 'free';
     user.balances = { ...QUOTAS.free };
     user.vipExpiresAt = null;
+    user.vipOrderNsu = null;
     return true;
   }
   return false;
 }
-function activateVip(user) {
+function activateVip(user, orderNsu) {
   user.plan = 'vip';
   user.balances = { ...QUOTAS.vip };
   user.vipExpiresAt = now() + CONFIG.vipDays * 24 * 60 * 60 * 1000;
+  user.vipOrderNsu = orderNsu || null;
 }
 
 // rate limit simples em memória (por IP + rota)
 const rateBuckets = new Map();
 function rateLimited(key, limit, windowMs) {
   const t = now();
+  if (rateBuckets.size > 5000) { // evita crescimento sem limite da memória
+    for (const [k, arr] of rateBuckets) {
+      if (!arr.length || t - arr[arr.length - 1] > 3600e3) rateBuckets.delete(k);
+    }
+  }
   const arr = (rateBuckets.get(key) || []).filter((x) => t - x < windowMs);
   arr.push(t);
   rateBuckets.set(key, arr);
   return arr.length > limit;
+}
+function clientIp(req) {
+  if (CONFIG.trustProxy) {
+    const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+    if (forwarded) return forwarded;
+  }
+  return req.socket.remoteAddress || 'local';
 }
 
 // ---------------------------------------------------------------- análise de risco
@@ -121,18 +168,38 @@ const BRAND_WORDS = ['shopee', 'mercadolivre', 'mercado-livre', 'amazon', 'magal
 const SUSPICIOUS_TLDS = ['.xyz', '.top', '.click', '.online', '.site', '.fun', '.icu', '.buzz', '.live', '.shop', '.store', '.vip', '.win', '.loan'];
 const SHORTENERS = ['bit.ly', 'tinyurl.com', 'cutt.ly', 'rebrand.ly', 'is.gd', 't.co', 'encurtador.dev', 'abre.ai'];
 
+const FILE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'pdf', 'doc', 'docx', 'xls', 'xlsx', 'zip', 'mp3', 'mp4', 'txt']);
 function extractDomains(text) {
   const matches = String(text).toLowerCase().match(/\b(?:https?:\/\/)?(?:www\.)?([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?:\/[^\s]*)?/g) || [];
-  return [...new Set(matches.map((m) => m.replace(/^https?:\/\//, '').replace(/^www\./, '').split('/')[0]))];
+  const domains = matches.map((m) => m.replace(/^https?:\/\//, '').replace(/^www\./, '').split('/')[0])
+    .filter((d) => {
+      const tld = d.split('.').pop();
+      // Ignora nome de arquivo (conversa.png), versão (1.2.3) e número solto.
+      return /^[a-z]{2,}$/.test(tld) && !FILE_EXTENSIONS.has(tld);
+    });
+  return [...new Set(domains)];
 }
 function extractIdentifiers(text) {
   const t = String(text).toLowerCase();
   const ids = new Set(extractDomains(t));
-  const digits = t.replace(/\D/g, '');
-  if (digits.length >= 10 && digits.length <= 13) ids.add(digits);
+  // Telefone: sequências com cara de telefone, não todos os dígitos da mensagem juntos.
+  for (const m of t.match(/(?:\+?55[\s().-]*)?(?:\(?\d{2}\)?[\s.-]*)?9?\d{4}[\s.-]?\d{4}\b/g) || []) {
+    const digits = m.replace(/\D/g, '');
+    if (digits.length >= 10 && digits.length <= 13) ids.add(digits);
+  }
   for (const m of t.match(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/g) || []) ids.add(m);
   for (const m of t.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g) || []) ids.add(m);
   return [...ids];
+}
+/** Normaliza o que o cliente denuncia para casar com o que a análise extrai. */
+function normalizeIdentifier(value) {
+  const raw = String(value || '').trim().toLowerCase();
+  if (!raw) return '';
+  const domains = extractDomains(raw);
+  if (/https?:\/\/|www\./.test(raw) && domains.length) return domains[0];
+  const digits = raw.replace(/\D/g, '');
+  if (/^\+?[\d\s().-]+$/.test(raw) && digits.length >= 10 && digits.length <= 13) return digits;
+  return raw.slice(0, 200);
 }
 
 function classifyCredit(kind, text, hasScreenshot) {
@@ -162,7 +229,7 @@ function analyzeRisk(text, userReports) {
   if (official) add(-35, 'Domínio oficial reconhecido. Confira mesmo assim se o endereço está digitado igual ao oficial.');
 
   for (const d of domains) {
-    if (SHORTENERS.includes(d)) add(20, `Link encurtado (${d}) esconde o destino real.`);
+    if (SHORTENERS.some((s) => d === s || d.endsWith('.' + s))) add(20, `Link encurtado (${d}) esconde o destino real.`);
     if (SUSPICIOUS_TLDS.some((tld) => d.endsWith(tld))) add(20, `Domínio com final pouco usado por empresas sérias (${d}).`);
     const brand = BRAND_WORDS.find((b) => d.includes(b));
     const isOfficialBrand = OFFICIAL_DOMAINS.some((o) => d === o || d.endsWith('.' + o));
@@ -218,7 +285,16 @@ async function infinitePay(pathname, payload) {
  * Confirma um pedido na InfinitePay e ativa o VIP somente com paid:true
  * e valor igual ao preço do VIP. Idempotente: pedido já pago não ativa de novo.
  */
-async function confirmOrder(order, { transaction_nsu, slug } = {}) {
+const confirmInFlight = new Map();
+async function confirmOrder(order, opts = {}) {
+  // Webhook e retorno do cliente podem chegar juntos: sem esta trava, os dois
+  // confirmariam em paralelo e o VIP ativaria duas vezes.
+  if (confirmInFlight.has(order.order_nsu)) return confirmInFlight.get(order.order_nsu);
+  const promise = confirmOrderOnce(order, opts).finally(() => confirmInFlight.delete(order.order_nsu));
+  confirmInFlight.set(order.order_nsu, promise);
+  return promise;
+}
+async function confirmOrderOnce(order, { transaction_nsu, slug } = {}) {
   if (order.status === 'paid') return { paid: true, already: true };
   if (transaction_nsu) order.transaction_nsu = transaction_nsu;
   if (slug) order.slug = slug;
@@ -245,7 +321,7 @@ async function confirmOrder(order, { transaction_nsu, slug } = {}) {
   order.status = 'paid';
   order.paidAt = now();
   order.captureMethod = data.capture_method || null;
-  activateVip(user);
+  activateVip(user, order.order_nsu);
   await saveDb();
   return { paid: true, already: false };
 }
@@ -262,16 +338,22 @@ function sendJson(res, status, obj) {
 }
 function readBody(req, limit = 2 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
-    const chunks = []; let size = 0;
+    const chunks = []; let size = 0; let tooLarge = false;
     req.on('data', (c) => {
       size += c.length;
-      if (size > limit) { reject(new Error('body_too_large')); req.destroy(); return; }
-      chunks.push(c);
+      if (size > limit) { tooLarge = true; chunks.length = 0; return; } // drena sem guardar
+      if (!tooLarge) chunks.push(c);
     });
     req.on('end', () => {
+      if (tooLarge) return reject(new Error('body_too_large'));
       const raw = Buffer.concat(chunks).toString('utf8');
       if (!raw) return resolve({});
-      try { resolve(JSON.parse(raw)); } catch { reject(new Error('invalid_json')); }
+      let parsed;
+      try { parsed = JSON.parse(raw); } catch { return reject(new Error('invalid_json')); }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return reject(new Error('invalid_json'));
+      }
+      resolve(parsed);
     });
     req.on('error', reject);
   });
@@ -280,7 +362,10 @@ function parseCookies(req) {
   const out = {};
   for (const part of String(req.headers.cookie || '').split(';')) {
     const i = part.indexOf('=');
-    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+    if (i > 0) {
+      try { out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim()); }
+      catch { out[part.slice(0, i).trim()] = part.slice(i + 1).trim(); } // cookie malformado não derruba a rota
+    }
   }
   return out;
 }
@@ -308,34 +393,103 @@ function publicBase(req) {
 }
 
 const MIME = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
+// Se o envio para o GitHub achatar as pastas (index.html, app.js e styles.css
+// soltos na raiz, sem public/), o servidor ainda encontra esses três arquivos.
+// Só esses nomes são servidos da raiz: server.js, .env etc. nunca são expostos.
+const ROOT_STATIC = new Set(['index.html', 'app.js', 'styles.css']);
+const STATIC_EXTENSIONS = new Set(Object.keys(MIME));
+function findStatic(file) {
+  if (!STATIC_EXTENSIONS.has(path.extname(file).toLowerCase())) return null;
+  const inPublic = path.normalize(path.join(PUBLIC_DIR, file));
+  if (inPublic.startsWith(PUBLIC_DIR + path.sep) && fs.existsSync(inPublic)) {
+    // realpath: symlink dentro de public/ não pode apontar para fora dela.
+    const real = fs.realpathSync(inPublic);
+    const realPublic = fs.existsSync(PUBLIC_DIR) ? fs.realpathSync(PUBLIC_DIR) : PUBLIC_DIR;
+    if (real.startsWith(realPublic + path.sep) && !fs.statSync(real).isDirectory()) return real;
+  }
+  if (ROOT_STATIC.has(file)) {
+    const inRoot = path.join(ROOT, file);
+    if (fs.existsSync(inRoot) && !fs.statSync(inRoot).isDirectory()) return inRoot;
+  }
+  return null;
+}
 function serveStatic(req, res, pathname) {
   const file = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
-  const full = path.normalize(path.join(PUBLIC_DIR, file));
-  if (!full.startsWith(PUBLIC_DIR) || !fs.existsSync(full) || fs.statSync(full).isDirectory()) {
-    // SPA: rotas como /pagamento/retorno caem no index
-    const index = path.join(PUBLIC_DIR, 'index.html');
-    res.writeHead(200, { 'Content-Type': MIME['.html'] });
-    return res.end(fs.readFileSync(index));
+  let full = findStatic(file);
+  if (!full) {
+    // SPA: só rotas sem extensão (ex.: /pagamento/retorno) caem no index.
+    // Arquivo inexistente com extensão é 404, nunca o HTML disfarçado.
+    if (path.extname(file)) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end(req.method === 'HEAD' ? undefined : 'Não encontrado.');
+    }
+    full = findStatic('index.html');
+    if (!full) {
+      res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end('index.html não encontrado (esperado em public/ ou na raiz).');
+    }
   }
-  res.writeHead(200, { 'Content-Type': MIME[path.extname(full)] || 'application/octet-stream' });
-  res.end(fs.readFileSync(full));
+  const body = fs.readFileSync(full);
+  res.writeHead(200, {
+    'Content-Type': MIME[path.extname(full).toLowerCase()] || 'application/octet-stream',
+    'Content-Length': body.length,
+    // HTML sempre fresco; JS/CSS com cache curto para não prender versão velha.
+    'Cache-Control': full.endsWith('.html') ? 'no-cache' : 'public, max-age=300',
+  });
+  res.end(req.method === 'HEAD' ? undefined : body);
 }
 
 async function handleApi(req, res, url) {
   const p = url.pathname;
-  const ip = req.socket.remoteAddress || 'local';
+  const ip = clientIp(req);
 
   if (p === '/api/health') return sendJson(res, 200, { ok: true, service: 'detector-de-golpes' });
+
+  // CSRF: rotas que mudam estado (exceto webhook, que não usa cookie) só
+  // aceitam JSON e, quando o navegador manda Origin, ela tem que ser a nossa.
+  if (['POST', 'DELETE', 'PUT', 'PATCH'].includes(req.method) && p !== '/api/webhooks/infinitepay') {
+    const contentType = String(req.headers['content-type'] || '');
+    if (req.method !== 'DELETE' && contentType && !contentType.includes('application/json')) {
+      return sendJson(res, 415, { error: 'Formato não aceito.' });
+    }
+    const origin = req.headers.origin;
+    if (origin) {
+      const allowed = new Set([`http://${req.headers.host}`, `https://${req.headers.host}`]);
+      if (CONFIG.publicUrl) allowed.add(CONFIG.publicUrl);
+      if (!allowed.has(origin.replace(/\/+$/, ''))) {
+        return sendJson(res, 403, { error: 'Origem não permitida.' });
+      }
+    }
+  }
 
   // ------------------------------------------------ webhook InfinitePay (sem login)
   if (p === '/api/webhooks/infinitepay' && req.method === 'POST') {
     let body;
     try { body = await readBody(req); } catch { return sendJson(res, 400, { ok: false }); }
-    const order_nsu = body.order_nsu || body.orderNsu;
+    const order_nsu = String(body.order_nsu || body.orderNsu || '');
     const transaction_nsu = body.transaction_nsu || body.transactionNsu;
     const slug = body.invoice_slug || body.slug;
     const order = db.orders.find((o) => o.order_nsu === order_nsu);
     if (!order) return sendJson(res, 400, { ok: false, error: 'pedido_desconhecido' });
+    const event = String(body.event || body.status || body.type || '').toLowerCase();
+    if (['refunded', 'chargeback', 'refund'].includes(event) && order.status === 'paid') {
+      // Estorno do pedido que ativou o VIP: revoga o plano dessa compra.
+      order.status = 'refunded';
+      const owner = db.users.find((u) => u.id === order.userId);
+      if (owner && owner.vipOrderNsu === order.order_nsu) {
+        owner.plan = 'free';
+        owner.balances = { ...QUOTAS.free };
+        owner.vipExpiresAt = null;
+        owner.vipOrderNsu = null;
+      }
+      await saveDb();
+      return sendJson(res, 200, { ok: true, paid: false, refunded: true });
+    }
+    if (['canceled', 'cancelled', 'payment_failed'].includes(event) && order.status !== 'paid') {
+      order.status = 'canceled';
+      await saveDb();
+      return sendJson(res, 200, { ok: true, paid: false });
+    }
     try {
       const result = await confirmOrder(order, { transaction_nsu, slug });
       // 200 sempre que processamos o aviso; ativação só com paid:true confirmado.
@@ -351,10 +505,10 @@ async function handleApi(req, res, url) {
     if (rateLimited('register:' + ip, 10, 3600e3)) return sendJson(res, 429, { error: 'Muitas tentativas. Aguarde um pouco.' });
     const body = await readBody(req);
     const name = String(body.name || '').trim().slice(0, 80);
-    const email = String(body.email || '').trim().toLowerCase();
+    const email = String(body.email || '').trim().toLowerCase().slice(0, 254);
     const password = String(body.password || '');
-    if (!name || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || password.length < 8) {
-      return sendJson(res, 400, { error: 'Informe nome, e-mail válido e senha com pelo menos 8 caracteres.' });
+    if (!name || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || password.length < 8 || password.length > 128) {
+      return sendJson(res, 400, { error: 'Informe nome, e-mail válido e senha de 8 a 128 caracteres.' });
     }
     if (db.users.some((u) => u.email === email)) return sendJson(res, 409, { error: 'Já existe conta com esse e-mail. Faça login.' });
     const salt = crypto.randomBytes(16).toString('hex');
@@ -370,9 +524,14 @@ async function handleApi(req, res, url) {
   if (p === '/api/auth/login' && req.method === 'POST') {
     if (rateLimited('login:' + ip, 20, 900e3)) return sendJson(res, 429, { error: 'Muitas tentativas. Aguarde alguns minutos.' });
     const body = await readBody(req);
-    const email = String(body.email || '').trim().toLowerCase();
+    const email = String(body.email || '').trim().toLowerCase().slice(0, 254);
+    const password = String(body.password || '').slice(0, 128);
     const user = db.users.find((u) => u.email === email);
-    const ok = user && safeEqual(hashPassword(String(body.password || ''), user.salt), user.passwordHash);
+    // Hash fictício quando o e-mail não existe: mesmo tempo de resposta,
+    // sem revelar se a conta existe.
+    const salt = user ? user.salt : '00000000000000000000000000000000';
+    const expected = user ? user.passwordHash : '0'.repeat(128);
+    const ok = Boolean(user) && safeEqual(hashPassword(password, salt), expected);
     if (!ok) return sendJson(res, 401, { error: 'E-mail ou senha incorretos.' });
     if (applyExpiry(user)) await saveDb();
     await startSession(res, user);
@@ -383,7 +542,8 @@ async function handleApi(req, res, url) {
     const token = cookie.split('.')[0];
     db.sessions = db.sessions.filter((s) => s.idHash !== sha256(token));
     await saveDb();
-    res.setHeader('Set-Cookie', 'dg_session=; HttpOnly; Path=/; Max-Age=0; SameSite=Lax');
+    res.setHeader('Set-Cookie', 'dg_session=; HttpOnly; Path=/; Max-Age=0; SameSite=Lax' +
+      (CONFIG.publicUrl.startsWith('https://') ? '; Secure' : ''));
     return sendJson(res, 200, { ok: true });
   }
 
@@ -398,8 +558,17 @@ async function handleApi(req, res, url) {
     if (rateLimited('analyze:' + user.id, 120, 3600e3)) return sendJson(res, 429, { error: 'Limite de análises por hora atingido.' });
     const body = await readBody(req, 6 * 1024 * 1024);
     const text = String(body.text || '').trim().slice(0, 5000);
-    const hasScreenshot = Boolean(body.screenshotName) || body.kind === 'screenshot';
-    if (!text && !hasScreenshot) return sendJson(res, 400, { error: 'Cole o link, a mensagem, o contato ou anexe a captura.' });
+    const hasScreenshot = Boolean(body.screenshotName);
+    if (body.kind === 'screenshot' && !hasScreenshot) {
+      return sendJson(res, 400, { error: 'Anexe a captura de tela ou troque o tipo de verificação.' });
+    }
+    if (!text) {
+      return sendJson(res, 400, {
+        error: hasScreenshot
+          ? 'Cole também o texto da conversa: a análise usa o texto, a captura fica no seu aparelho.'
+          : 'Cole o link, a mensagem ou o contato suspeito.',
+      });
+    }
     const credit = classifyCredit(body.kind, text, hasScreenshot);
     if (user.balances[credit] <= 0) {
       return sendJson(res, 402, {
@@ -419,6 +588,9 @@ async function handleApi(req, res, url) {
       createdAt: now(),
     };
     db.analyses.unshift(analysis);
+    // Teto de histórico por conta para o banco JSON não crescer sem limite.
+    let kept = 0;
+    db.analyses = db.analyses.filter((a) => a.userId !== user.id || ++kept <= 500);
     await saveDb();
     return sendJson(res, 200, { analysis, user: publicUser(user) });
   }
@@ -436,10 +608,13 @@ async function handleApi(req, res, url) {
   }
   if (p === '/api/reports' && req.method === 'POST') {
     const body = await readBody(req);
-    const identifier = String(body.identifier || '').trim().toLowerCase().slice(0, 200);
+    const identifier = normalizeIdentifier(body.identifier);
     if (!identifier) return sendJson(res, 400, { error: 'Informe o link, telefone ou chave Pix denunciado.' });
     if (db.reports.some((r) => r.userId === user.id && r.identifier === identifier)) {
       return sendJson(res, 409, { error: 'Você já denunciou esse identificador.' });
+    }
+    if (db.reports.filter((r) => r.userId === user.id).length >= 200) {
+      return sendJson(res, 400, { error: 'Limite de denúncias atingido. Remova alguma antiga.' });
     }
     const report = {
       id: crypto.randomUUID(), userId: user.id, identifier,
@@ -452,7 +627,8 @@ async function handleApi(req, res, url) {
     return sendJson(res, 201, { report: { ...report, createdAt: iso(report.createdAt) } });
   }
   if (p.startsWith('/api/reports/') && req.method === 'DELETE') {
-    const id = decodeURIComponent(p.slice('/api/reports/'.length));
+    let id = p.slice('/api/reports/'.length);
+    try { id = decodeURIComponent(id); } catch { /* id malformado: não casa com nada */ }
     db.reports = db.reports.filter((r) => !(r.id === id && r.userId === user.id));
     await saveDb();
     return sendJson(res, 200, { ok: true });
@@ -460,6 +636,9 @@ async function handleApi(req, res, url) {
 
   // ------------------------------------------------ checkout VIP
   if (p === '/api/checkout' && req.method === 'POST') {
+    if (rateLimited('checkout:' + user.id, 10, 3600e3)) {
+      return sendJson(res, 429, { error: 'Muitas tentativas de checkout. Aguarde um pouco.' });
+    }
     const base = publicBase(req);
     const order = {
       id: crypto.randomUUID(),
@@ -528,10 +707,13 @@ function createServer() {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Referrer-Policy', 'same-origin');
+    res.setHeader('Content-Security-Policy',
+      "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+      "img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
     try {
       const url = new URL(req.url, 'http://localhost');
       if (url.pathname.startsWith('/api/')) return await handleApi(req, res, url);
-      if (req.method !== 'GET') { res.writeHead(405); return res.end(); }
+      if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405); return res.end(); }
       return serveStatic(req, res, url.pathname);
     } catch (e) {
       if (e.message === 'invalid_json') return sendJson(res, 400, { error: 'Dados inválidos.' });
@@ -544,10 +726,16 @@ function createServer() {
 }
 
 if (require.main === module) {
-  createServer().listen(CONFIG.port, () => {
+  const server = createServer().listen(CONFIG.port, () => {
     console.log(`Detector de Golpes rodando em http://localhost:${CONFIG.port}`);
     console.log(`Handle InfinitePay: ${CONFIG.handle} | Webhook: ${(CONFIG.publicUrl || 'http://localhost:' + CONFIG.port)}/api/webhooks/infinitepay`);
+    if (!CONFIG.publicUrl) {
+      console.warn('[aviso] PUBLIC_URL não definido: em produção defina a URL pública final, senão redirect/webhook da InfinitePay usam o endereço da requisição.');
+    }
   });
+  for (const signal of ['SIGTERM', 'SIGINT']) {
+    process.on(signal, () => server.close(async () => { await writeQueue; process.exit(0); }));
+  }
 }
 
-module.exports = { createServer, analyzeRisk, classifyCredit, applyExpiry, QUOTAS, CONFIG };
+module.exports = { createServer, analyzeRisk, classifyCredit, applyExpiry, normalizeIdentifier, QUOTAS, CONFIG };

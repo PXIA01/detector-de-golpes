@@ -65,3 +65,13 @@ textarea{resize:vertical}
 .item .meta{font-size:.82rem;color:var(--suave)}
 .item button{float:right}
 footer{color:#9fb4d8;text-align:center;padding:0 18px 34px;max-width:720px;margin:0 auto;font-size:.88rem}
+@media(max-width:560px){
+  .topo{flex-wrap:wrap}
+  .nota{align-items:flex-start}
+  .circulo{width:84px;height:84px;flex-basis:84px}
+  .linha{flex-direction:column}
+  .linha .btn{width:100%}
+  .indicador .linha-topo{gap:8px;font-size:.92rem}
+  .cartao{padding:18px}
+}
+input,textarea,select{min-width:0}

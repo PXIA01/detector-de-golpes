@@ -21,6 +21,8 @@ function check(name, cond, extra = '') {
 // ---------------- mock InfinitePay
 let mockPaid = false;       // controla o payment_check
 let mockAmount = 1490;      // controla o valor confirmado
+let mockDelayMs = 0;        // atrasa o payment_check (teste de corrida)
+let paymentCheckCalls = 0;
 const mockCalls = [];
 const mock = http.createServer((req, res) => {
   let raw = '';
@@ -33,18 +35,22 @@ const mock = http.createServer((req, res) => {
       return res.end(JSON.stringify({ url: 'https://checkout.exemplo/pagar/' + body.order_nsu, slug: 'slug-' + body.order_nsu }));
     }
     if (req.url === '/payment_check') {
-      return res.end(JSON.stringify({
+      paymentCheckCalls++;
+      const responder = () => res.end(JSON.stringify({
         success: true, paid: mockPaid, amount: mockAmount,
         paid_amount: mockPaid ? mockAmount : 0, installments: 1, capture_method: 'pix',
       }));
+      return mockDelayMs ? setTimeout(responder, mockDelayMs) : responder();
     }
     res.statusCode = 404; res.end('{}');
   });
 });
 
+const APP_ROOT = fs.existsSync(path.join(__dirname, 'server.js'))
+  ? __dirname : path.join(__dirname, '..'); // funciona em test/ ou solto na raiz
 function startApp(env) {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
+    const child = spawn(process.execPath, [path.join(APP_ROOT, 'server.js')], {
       env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'],
     });
     let out = '';
@@ -165,6 +171,99 @@ async function main() {
   check('denúncia registrada', r.status === 201);
   r = await req('POST', '/api/analyze', { kind: 'link', text: 'olha esse premio-pix-liberado.xyz de novo' });
   check('identificador denunciado sobe a nota', r.data.analysis.signals.some((s) => s.label.includes('já denunciado')));
+
+
+  console.log('== segurança e entradas inválidas ==');
+  let res = await fetch(base + '/api/me', { headers: { Cookie: 'dg_session=%E0%A4%A' } });
+  check('cookie malformado não gera 500', res.status === 401, 'status=' + res.status);
+  res = await fetch(base + '/api/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '[1,2,3]' });
+  check('corpo JSON não-objeto retorna 400', res.status === 400, 'status=' + res.status);
+  res = await fetch(base + '/api/analyze', { method: 'POST', headers: { 'Content-Type': 'text/plain', Cookie: cookie }, body: '{"kind":"link","text":"x"}' });
+  check('POST sem JSON retorna 415 (CSRF)', res.status === 415, 'status=' + res.status);
+  res = await fetch(base + '/api/analyze', { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: 'https://site-malicioso.exemplo', Cookie: cookie }, body: '{"kind":"link","text":"x"}' });
+  check('Origin estranha retorna 403 (CSRF)', res.status === 403, 'status=' + res.status);
+  res = await fetch(base + '/api/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email: 'teste@exemplo.com', password: 'x'.repeat(2 * 1024 * 1024 + 10) }) });
+  check('corpo grande demais retorna 413', res.status === 413, 'status=' + res.status);
+  r = await req('POST', '/api/auth/login', { email: 'nao-existe@exemplo.com', password: 'qualquer-senha' }, false);
+  check('login de e-mail inexistente retorna 401', r.status === 401);
+  res = await fetch(base + '/server.js');
+  check('server.js não é servido como arquivo estático', !(await res.text()).includes('Detector de Golpes — versão pública'));
+  res = await fetch(base + '/../server.js');
+  check('path traversal não expõe server.js', !(await res.text()).includes('Checkout Integrado InfinitePay'));
+  res = await fetch(base + '/', { method: 'HEAD' });
+  check('HEAD / responde 200', res.status === 200);
+  res = await fetch(base + '/app.js');
+  check('app.js servido (layout normal)', res.status === 200 && (await res.text()).includes('renderSaldo'));
+
+  console.log('== captura exige arquivo e texto, sem consumir saldo ==');
+  r = await req('GET', '/api/me');
+  const antesCaptura = r.data.user.balances.screenshot;
+  r = await req('POST', '/api/analyze', { kind: 'screenshot', text: 'texto da conversa' });
+  check('captura sem arquivo retorna 400', r.status === 400, JSON.stringify(r.data));
+  r = await req('POST', '/api/analyze', { kind: 'screenshot', text: '', screenshotName: 'conversa.png' });
+  check('captura sem texto retorna 400', r.status === 400, JSON.stringify(r.data));
+  r = await req('GET', '/api/me');
+  check('saldo de capturas não foi consumido', r.data.user.balances.screenshot === antesCaptura);
+
+  console.log('== denúncia com URL completa casa com a análise ==');
+  r = await req('POST', '/api/reports', { identifier: 'https://www.golpe-novo-xyz.top/pagina?x=1' });
+  check('denúncia normaliza para o domínio', r.status === 201 && r.data.report.identifier === 'golpe-novo-xyz.top', JSON.stringify(r.data));
+  r = await req('POST', '/api/analyze', { kind: 'link', text: 'entra em golpe-novo-xyz.top agora' });
+  check('domínio denunciado sobe a nota', r.data.analysis.signals.some((x) => x.label.includes('já denunciado')));
+
+  console.log('== webhook simultâneo ativa uma vez só ==');
+  cookie = '';
+  await req('POST', '/api/auth/register', { name: 'Corrida', email: 'corrida@exemplo.com', password: 'senha-de-teste-789' });
+  r = await req('POST', '/api/checkout', {});
+  const order3 = r.data.order_nsu;
+  mockPaid = true; mockAmount = 1490; mockDelayMs = 250;
+  const checksAntes = paymentCheckCalls;
+  await Promise.all([0, 1, 2].map(() => req('POST', '/api/webhooks/infinitepay',
+    { order_nsu: order3, transaction_nsu: 'txn-3', invoice_slug: 'slug-' + order3 }, false)));
+  mockDelayMs = 0;
+  check('payment_check chamado uma vez na corrida', paymentCheckCalls === checksAntes + 1,
+    'chamadas=' + (paymentCheckCalls - checksAntes));
+  r = await req('GET', '/api/me');
+  check('VIP da corrida ativo 100/100/100', r.data.user.plan === 'vip' && r.data.user.balances.link === 100);
+
+  console.log('== estorno revoga o VIP daquela compra ==');
+  r = await req('POST', '/api/webhooks/infinitepay',
+    { order_nsu: order3, transaction_nsu: 'txn-3', invoice_slug: 'slug-' + order3, event: 'refunded' }, false);
+  check('webhook de estorno aceito', r.status === 200 && r.data.refunded === true, JSON.stringify(r.data));
+  r = await req('GET', '/api/me');
+  check('após estorno volta ao Free 10/5/5', r.data.user.plan === 'free' && r.data.user.balances.link === 10);
+
+  console.log('== layout achatado (arquivos soltos na raiz) ==');
+  {
+    const flatDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dg-flat-'));
+    const raiz = APP_ROOT;
+    for (const f of ['server.js', 'package.json']) fs.copyFileSync(path.join(raiz, f), path.join(flatDir, f));
+    for (const f of ['index.html', 'app.js', 'styles.css']) {
+      const origem = fs.existsSync(path.join(raiz, 'public', f)) ? path.join(raiz, 'public', f) : path.join(raiz, f);
+      fs.copyFileSync(origem, path.join(flatDir, f));
+    }
+    const flatPort = appPort + 700;
+    const flat = spawn(process.execPath, [path.join(flatDir, 'server.js')], {
+      env: { ...env, PORT: String(flatPort), PUBLIC_URL: `http://127.0.0.1:${flatPort}`,
+             DATA_FILE: path.join(flatDir, 'db.json') },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    await new Promise((resolve) => { flat.stdout.on('data', (d) => String(d).includes('rodando') && resolve()); setTimeout(resolve, 4000); });
+    const flatBase = `http://127.0.0.1:${flatPort}`;
+    res = await fetch(flatBase + '/');
+    check('achatado: / abre o index.html da raiz', res.status === 200 && (await res.text()).includes('Detector de Golpes'));
+    res = await fetch(flatBase + '/app.js');
+    check('achatado: /app.js servido da raiz', res.status === 200);
+    res = await fetch(flatBase + '/styles.css');
+    check('achatado: /styles.css servido da raiz', res.status === 200);
+    res = await fetch(flatBase + '/pagamento/retorno');
+    check('achatado: rota de retorno cai no index', res.status === 200 && (await res.text()).includes('Detector de Golpes'));
+    flat.kill();
+  }
+
+  // volta para a conta principal para o teste de expiração
+  cookie = '';
+  await req('POST', '/api/auth/login', { email: 'teste@exemplo.com', password: 'senha-de-teste-123' });
 
   console.log('== expiração do VIP volta ao Free ==');
   app.kill();
