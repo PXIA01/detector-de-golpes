@@ -18,6 +18,15 @@ Aplicativo web completo e implantável: página de venda, cadastro/login, análi
 
 > O link de pagamento manual criado no app da InfinitePay **não** serve para isso: ele não avisa o servidor nem identifica o cliente. Quem faz a confirmação automática é o Checkout Integrado acima.
 
+## Denúncias: base pessoal + compartilhada anônima
+
+Ao denunciar um link, telefone ou chave Pix, o identificador normalizado fica salvo na conta de quem denunciou e também passa a ajudar outras pessoas:
+
+- **Sinal pessoal (+35):** se o identificador aparece de novo numa análise da própria conta, a nota sobe com o aviso "já denunciado por você".
+- **Sinal compartilhado (+15 ou +30):** se o identificador foi denunciado por **outras** contas, a análise mostra só a contagem de contas distintas — "denunciado por N pessoa(s) no Detector (relato de usuários, não confirmação oficial)" — com +15 para 1 conta e +30 para 2 ou mais. Pessoal e compartilhada não somam para o mesmo identificador da própria conta, e a nota continua com teto de 100.
+- **Privacidade:** nenhuma resposta da API ou da tela expõe quem denunciou, e-mail ou lista de denunciantes — só o número de contas distintas. Uma conta conta uma única vez por identificador, e remover a denúncia faz ela deixar de contar para todo mundo.
+- **Honestidade:** denúncia é **relato de usuário, não fato confirmado** e não é enviada automaticamente para banco, polícia ou WhatsApp. Ainda **não há moderação nem contestação** (limitação conhecida): um identificador inocente pode ser denunciado por engano ou má-fé e só some da contagem se quem denunciou remover. Antes de divulgar identificadores publicamente ou usar a contagem como prova, é preciso criar moderação e direito de contestação.
+
 ## Rodar localmente
 
 ```bash
@@ -32,7 +41,7 @@ Testes (sobem um mock da InfinitePay; nenhum pagamento real, nenhuma credencial 
 npm test
 ```
 
-Os testes cobrem: cadastro e saldo inicial 10/5/5, análise consumindo o crédito certo (link/contato/captura), bloqueio ao zerar, criação do checkout com handle e 1490 centavos, webhook com `paid: false` **sem** ativar, webhook com `paid: true` ativando 100/100/100 por 30 dias, webhook duplicado e simultâneo sem ativar duas vezes, valor errado sem ativar, estorno revogando o VIP, histórico/denúncias por conta, segurança (CSRF, cookie malformado, corpo grande, path traversal), layout achatado com arquivos soltos na raiz e expiração do VIP voltando ao Free.
+Os testes cobrem: cadastro e saldo inicial 10/5/5, análise consumindo o crédito certo (link/contato/captura), bloqueio ao zerar, criação do checkout com handle e 1490 centavos, webhook com `paid: false` **sem** ativar, webhook com `paid: true` ativando 100/100/100 por 30 dias, webhook duplicado e simultâneo sem ativar duas vezes, valor errado sem ativar, estorno revogando o VIP, histórico/denúncias por conta, base compartilhada de denúncias (outra conta vê contagem e bônus +15/+30, mesma conta não dobra nem soma pessoal com compartilhada, remoção reduz/zera a contagem para terceiros e nenhuma resposta vaza a identidade de quem denunciou), segurança (CSRF, cookie malformado, corpo grande, path traversal), layout achatado com arquivos soltos na raiz e expiração do VIP voltando ao Free.
 
 ## Implantação pública — passo a passo
 
@@ -107,5 +116,5 @@ O servidor funciona nos dois layouts: com `index.html`, `app.js` e `styles.css` 
 - Senha guardada com hash `scrypt` + sal; sessão por cookie `httpOnly` assinado.
 - Nenhum dado de cartão passa pelo nosso servidor: pagamento é na página da InfinitePay.
 - A captura de tela não é enviada nem guardada no servidor (só o nome do arquivo no histórico); a análise usa o texto colado pelo cliente. Leitura automática da imagem (OCR) é uma melhoria futura — não prometa isso ao cliente ainda.
-- A nota de risco é estimativa de prevenção, não prova de crime. Denúncias são pessoais (por conta) nesta versão; base compartilhada exige moderação e direito de contestação antes de publicar qualquer identificador.
+- A nota de risco é estimativa de prevenção, não prova de crime. Denúncias alimentam a base compartilhada anônima descrita acima (só contagem de contas distintas, relato não confirmado, sem envio automático a banco/polícia). Moderação e direito de contestação ainda não existem — são limitação conhecida e requisito antes de publicar qualquer identificador ou tratar a contagem como prova.
 - Sem renovação automática: o VIP vale 30 dias por pagamento; acabou o saldo ou o prazo, o cliente ativa de novo pelo mesmo botão.

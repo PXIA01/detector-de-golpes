@@ -217,7 +217,11 @@ function classifyCredit(kind, text, hasScreenshot) {
   return looksContact ? 'contact' : 'link';
 }
 
-function analyzeRisk(text, userReports) {
+/**
+ * sharedReportCounts: { identificadorNormalizado: nº de OUTRAS contas distintas
+ * que denunciaram }. Só a contagem entra aqui — nunca quem denunciou.
+ */
+function analyzeRisk(text, userReports, sharedReportCounts = {}) {
   const raw = String(text || '');
   const t = raw.toLowerCase();
   const domains = extractDomains(t);
@@ -256,6 +260,25 @@ function analyzeRisk(text, userReports) {
   const reported = identifiers.filter((id) => userReports.some((r) => r.identifier === id));
   if (reported.length) add(35, `Identificador já denunciado por você antes: ${reported.join(', ')}.`);
 
+  // Base compartilhada: relatos de OUTRAS contas. Identificador que a própria
+  // conta já denunciou fica só no sinal pessoal (+35) — pessoal e compartilhada
+  // não somam para o mesmo identificador. O bônus compartilhado é único por
+  // análise, pela maior contagem: +15 (1 conta) ou +30 (2+ contas distintas).
+  const shared = identifiers
+    .filter((id) => !reported.includes(id))
+    .map((id) => ({ identifier: id, count: Number(sharedReportCounts[id]) || 0 }))
+    .filter((s) => s.count > 0);
+  let sharedReports = [];
+  if (shared.length) {
+    const maxCount = Math.max(...shared.map((s) => s.count));
+    sharedReports = shared.filter((s) => s.count === maxCount);
+    const points = maxCount >= 2 ? 30 : 15;
+    const ids = sharedReports.map((s) => s.identifier).join(', ');
+    add(points, sharedReports.length === 1
+      ? `Este identificador foi denunciado por ${maxCount} pessoa(s) no Detector (relato de usuários, não confirmação oficial): ${ids}.`
+      : `Estes identificadores foram denunciados por ${maxCount} pessoa(s) cada um no Detector (relato de usuários, não confirmação oficial): ${ids}.`);
+  }
+
   if (!signals.length) add(5, 'Nenhum sinal clássico encontrado, mas isso não garante que é seguro.');
   score = Math.max(0, Math.min(100, score));
   const level = score >= 70 ? 'Golpe muito provável' : score >= 40 ? 'Risco alto' : score >= 20 ? 'Atenção' : 'Risco baixo';
@@ -264,7 +287,7 @@ function analyzeRisk(text, userReports) {
     : score >= 20
       ? 'Desconfie: confirme pelo canal oficial da empresa antes de pagar ou clicar.'
       : 'Parece menos arriscado, mas confira o endereço e o recebedor antes de confirmar qualquer Pix.';
-  return { score, level, signals, recommendation, domains, identifiers };
+  return { score, level, signals, recommendation, domains, identifiers, sharedReports };
 }
 
 // ---------------------------------------------------------------- InfinitePay
@@ -578,13 +601,22 @@ async function handleApi(req, res, url) {
     }
     user.balances[credit] -= 1;
     const userReports = db.reports.filter((r) => r.userId === user.id);
-    const result = analyzeRisk(text, userReports);
+    // Contagem compartilhada: contas DISTINTAS diferentes da atual, por
+    // identificador normalizado. Só o número sai daqui — nenhuma identidade.
+    const sharedReportCounts = {};
+    for (const id of extractIdentifiers(text)) {
+      sharedReportCounts[id] = new Set(
+        db.reports.filter((r) => r.identifier === id && r.userId !== user.id).map((r) => r.userId),
+      ).size;
+    }
+    const result = analyzeRisk(text, userReports, sharedReportCounts);
     const analysis = {
       id: crypto.randomUUID(), userId: user.id, credit,
       inputPreview: text.slice(0, 300),
       screenshotName: hasScreenshot ? String(body.screenshotName || 'captura').slice(0, 120) : null,
       score: result.score, level: result.level, signals: result.signals,
       recommendation: result.recommendation, identifiers: result.identifiers,
+      sharedReports: result.sharedReports,
       createdAt: now(),
     };
     db.analyses.unshift(analysis);
@@ -602,8 +634,9 @@ async function handleApi(req, res, url) {
   }
 
   if (p === '/api/reports' && req.method === 'GET') {
+    // userId nunca sai na API: denúncia é anônima para fora da conta dona.
     const items = db.reports.filter((r) => r.userId === user.id)
-      .map((r) => ({ ...r, createdAt: iso(r.createdAt) }));
+      .map(({ userId, ...r }) => ({ ...r, createdAt: iso(r.createdAt) }));
     return sendJson(res, 200, { items });
   }
   if (p === '/api/reports' && req.method === 'POST') {
@@ -624,7 +657,8 @@ async function handleApi(req, res, url) {
     };
     db.reports.unshift(report);
     await saveDb();
-    return sendJson(res, 201, { report: { ...report, createdAt: iso(report.createdAt) } });
+    const { userId: _dono, ...publicReport } = report;
+    return sendJson(res, 201, { report: { ...publicReport, createdAt: iso(report.createdAt) } });
   }
   if (p.startsWith('/api/reports/') && req.method === 'DELETE') {
     let id = p.slice('/api/reports/'.length);

@@ -93,7 +93,7 @@ async function denunciar(identifier) {
   try {
     await api('/api/reports', { method: 'POST', body: JSON.stringify({ identifier }) });
     await carregarDenuncias();
-    alert('Denúncia registrada na sua conta. Se esse identificador aparecer de novo, a nota sobe.');
+    alert('Denúncia registrada na sua conta. Se esse identificador aparecer de novo, a nota sobe nas suas análises e outras pessoas veem, de forma anônima, que ele já foi denunciado.');
     return true;
   } catch (e) { alert(e.message); return false; }
 }

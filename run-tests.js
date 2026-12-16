@@ -211,6 +211,91 @@ async function main() {
   r = await req('POST', '/api/analyze', { kind: 'link', text: 'entra em golpe-novo-xyz.top agora' });
   check('domínio denunciado sobe a nota', r.data.analysis.signals.some((x) => x.label.includes('já denunciado')));
 
+  console.log('== base compartilhada de denúncias (anônima, só contagem) ==');
+  async function reqAs(cookieValue, method, pathname, body) {
+    const res = await fetch(base + pathname, {
+      method,
+      headers: { 'Content-Type': 'application/json', ...(cookieValue ? { Cookie: cookieValue } : {}) },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const setCookie = res.headers.get('set-cookie');
+    return { status: res.status, data: await res.json().catch(() => ({})),
+             cookie: setCookie ? setCookie.split(';')[0] : cookieValue };
+  }
+  async function registrar(nome, email) {
+    const x = await reqAs('', 'POST', '/api/auth/register', { name: nome, email, password: 'senha-de-teste-123' });
+    return x.cookie;
+  }
+  const cookieA = await registrar('Denunciante A', 'denunciante-a@exemplo.com');
+  const cookieB = await registrar('Denunciante B', 'denunciante-b@exemplo.com');
+  const cookieC = await registrar('Observador C', 'observador-c@exemplo.com');
+  const textoCompartilhado = 'confere relatocompartilhado.com';
+  const sinalCompartilhado = (data) => data.analysis.signals.find((s) => s.label.includes('relato de usuários'));
+
+  r = await reqAs(cookieC, 'POST', '/api/analyze', { kind: 'link', text: textoCompartilhado });
+  check('sem denúncias, sem sinal compartilhado', !sinalCompartilhado(r.data) && r.data.analysis.score === 5,
+    JSON.stringify(r.data.analysis.signals));
+
+  const denunciaA = await reqAs(cookieA, 'POST', '/api/reports',
+    { identifier: 'https://www.relatocompartilhado.com/pagina?x=1' });
+  check('denúncia da conta A registrada sem expor userId',
+    denunciaA.status === 201 && denunciaA.data.report.identifier === 'relatocompartilhado.com' &&
+    !('userId' in denunciaA.data.report), JSON.stringify(denunciaA.data));
+  r = await reqAs(cookieA, 'GET', '/api/reports');
+  check('lista de denúncias não expõe userId', r.data.items.every((i) => !('userId' in i)));
+  r = await reqAs(cookieA, 'POST', '/api/reports', { identifier: 'relatocompartilhado.com' });
+  check('mesma conta não denuncia duas vezes (409)', r.status === 409);
+
+  r = await reqAs(cookieA, 'POST', '/api/analyze', { kind: 'link', text: textoCompartilhado });
+  check('quem denunciou vê só o sinal pessoal (+35), sem dobrar',
+    r.data.analysis.score === 35 && !sinalCompartilhado(r.data) &&
+    r.data.analysis.signals.some((s) => s.label.includes('já denunciado por você')),
+    JSON.stringify(r.data.analysis.signals));
+
+  r = await reqAs(cookieC, 'POST', '/api/analyze', { kind: 'link', text: textoCompartilhado });
+  check('outra conta vê contagem 1 e bônus +15',
+    r.data.analysis.score === 15 && sinalCompartilhado(r.data) &&
+    sinalCompartilhado(r.data).points === 15 &&
+    sinalCompartilhado(r.data).label.includes('denunciado por 1 pessoa(s)') &&
+    sinalCompartilhado(r.data).label.includes('não confirmação oficial') &&
+    JSON.stringify(r.data.analysis.sharedReports) ===
+      JSON.stringify([{ identifier: 'relatocompartilhado.com', count: 1 }]),
+    JSON.stringify(r.data.analysis));
+  check('resposta não vaza identidade de quem denunciou',
+    !JSON.stringify(r.data).includes('denunciante-a@exemplo.com') &&
+    !JSON.stringify(r.data).includes('Denunciante A'));
+
+  const denunciaB = await reqAs(cookieB, 'POST', '/api/reports', { identifier: 'relatocompartilhado.com' });
+  check('denúncia da conta B registrada', denunciaB.status === 201);
+  r = await reqAs(cookieC, 'POST', '/api/analyze', { kind: 'link', text: textoCompartilhado });
+  check('duas contas distintas: contagem 2 e bônus +30',
+    r.data.analysis.score === 30 && sinalCompartilhado(r.data) &&
+    sinalCompartilhado(r.data).points === 30 &&
+    sinalCompartilhado(r.data).label.includes('denunciado por 2 pessoa(s)'),
+    JSON.stringify(r.data.analysis.signals));
+  check('resposta com 2 denunciantes segue sem vazar identidade',
+    !JSON.stringify(r.data).includes('denunciante-a@exemplo.com') &&
+    !JSON.stringify(r.data).includes('denunciante-b@exemplo.com') &&
+    !JSON.stringify(r.data).includes('Denunciante'));
+
+  r = await reqAs(cookieA, 'POST', '/api/analyze', { kind: 'link', text: textoCompartilhado });
+  check('pessoal e compartilhada não somam no mesmo identificador',
+    r.data.analysis.score === 35 && !sinalCompartilhado(r.data),
+    JSON.stringify(r.data.analysis.signals));
+
+  await reqAs(cookieA, 'DELETE', '/api/reports/' + denunciaA.data.report.id);
+  r = await reqAs(cookieC, 'POST', '/api/analyze', { kind: 'link', text: textoCompartilhado });
+  check('remover uma denúncia volta a contagem para 1 (+15)',
+    r.data.analysis.score === 15 && sinalCompartilhado(r.data) &&
+    sinalCompartilhado(r.data).label.includes('denunciado por 1 pessoa(s)'),
+    JSON.stringify(r.data.analysis.signals));
+  await reqAs(cookieB, 'DELETE', '/api/reports/' + denunciaB.data.report.id);
+  r = await reqAs(cookieC, 'POST', '/api/analyze', { kind: 'link', text: textoCompartilhado });
+  check('remover todas zera a contagem para terceiros',
+    r.data.analysis.score === 5 && !sinalCompartilhado(r.data) &&
+    r.data.analysis.sharedReports.length === 0,
+    JSON.stringify(r.data.analysis.signals));
+
   console.log('== webhook simultâneo ativa uma vez só ==');
   cookie = '';
   await req('POST', '/api/auth/register', { name: 'Corrida', email: 'corrida@exemplo.com', password: 'senha-de-teste-789' });
