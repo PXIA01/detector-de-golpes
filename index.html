@@ -81,6 +81,31 @@
         <p class="erro" id="auth-erro" hidden></p>
         <button class="btn grande" type="submit" id="auth-botao">Criar conta e testar</button>
       </form>
+      <div id="bloco-google" hidden>
+        <p class="divisor"><span>ou</span></p>
+        <button class="btn grande google" type="button" id="botao-google">Entrar com Google</button>
+      </div>
+      <p class="mini centro" id="bloco-esqueci" hidden>
+        <button class="link" id="esqueci-senha" type="button">Esqueci minha senha</button>
+      </p>
+      <form id="form-esqueci" hidden>
+        <p class="mini">Informe o e-mail da conta. Se ele tiver conta, enviamos um link para criar uma nova senha (vale por 1 hora).</p>
+        <label>E-mail
+          <input name="email" type="email" autocomplete="email" required>
+        </label>
+        <p class="sucesso" id="esqueci-mensagem" hidden></p>
+        <button class="btn grande" type="submit">Enviar link de recuperação</button>
+        <p class="mini centro"><button class="link" id="esqueci-voltar" type="button">← Voltar ao login</button></p>
+      </form>
+      <form id="form-reset" hidden>
+        <p class="mini">Escolha a nova senha da sua conta. Depois de salvar, você entra com ela — as sessões antigas são encerradas.</p>
+        <label>Nova senha
+          <input name="password" type="password" autocomplete="new-password" minlength="8" required>
+        </label>
+        <p class="erro" id="reset-erro" hidden></p>
+        <p class="sucesso" id="reset-mensagem" hidden></p>
+        <button class="btn grande" type="submit">Salvar nova senha</button>
+      </form>
       <p class="mini centro">
         <span id="auth-alternar-texto">Já tem conta?</span>
         <button class="link" id="auth-alternar" type="button">Entrar</button>

@@ -3,6 +3,8 @@ const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 let usuario = null;
 let modoAuth = 'cadastro';
+let configPublica = { googleLogin: false, passwordReset: false };
+let tokenReset = null;
 
 const ROTULOS = { link: 'Links e mensagens', contact: 'Contatos', screenshot: 'Capturas de tela' };
 
@@ -103,8 +105,17 @@ async function entrarNoApp() {
   await Promise.all([carregarHistorico(), carregarDenuncias()]);
 }
 
+function mostrarSubformAuth(qual) {
+  $('#form-auth').hidden = qual !== 'principal';
+  $('#bloco-google').hidden = qual !== 'principal' || !configPublica.googleLogin;
+  $('#bloco-esqueci').hidden = qual !== 'principal' || !configPublica.passwordReset;
+  $('#form-esqueci').hidden = qual !== 'esqueci';
+  $('#form-reset').hidden = qual !== 'reset';
+  $('#auth-alternar').parentElement.hidden = qual !== 'principal';
+}
 function abrirAuth(modo) {
   modoAuth = modo;
+  mostrarSubformAuth('principal');
   $('#auth-titulo').textContent = modo === 'cadastro' ? 'Criar conta grátis' : 'Entrar na sua conta';
   $('#campo-nome').hidden = modo !== 'cadastro';
   $('#campo-nome input').required = modo === 'cadastro';
@@ -126,6 +137,42 @@ function ligarAcoes() {
 }
 
 $('#auth-alternar').onclick = () => abrirAuth(modoAuth === 'cadastro' ? 'login' : 'cadastro');
+$('#botao-google').onclick = () => { window.location.href = '/api/auth/google'; };
+$('#esqueci-senha').onclick = () => {
+  $('#auth-titulo').textContent = 'Recuperar senha';
+  $('#esqueci-mensagem').hidden = true;
+  mostrarSubformAuth('esqueci');
+  mostrar('auth');
+};
+$('#esqueci-voltar').onclick = () => abrirAuth('login');
+$('#form-esqueci').onsubmit = async (ev) => {
+  ev.preventDefault();
+  const dados = Object.fromEntries(new FormData(ev.target));
+  const botao = ev.target.querySelector('button[type=submit]'); botao.disabled = true;
+  try {
+    const r = await api('/api/auth/forgot', { method: 'POST', body: JSON.stringify(dados) });
+    const msg = $('#esqueci-mensagem'); msg.textContent = r.message; msg.hidden = false;
+  } catch (e) {
+    const msg = $('#esqueci-mensagem'); msg.textContent = e.message; msg.hidden = false;
+  } finally { botao.disabled = false; }
+};
+$('#form-reset').onsubmit = async (ev) => {
+  ev.preventDefault();
+  const dados = Object.fromEntries(new FormData(ev.target));
+  const botao = ev.target.querySelector('button[type=submit]'); botao.disabled = true;
+  $('#reset-erro').hidden = true;
+  try {
+    const r = await api('/api/auth/reset', {
+      method: 'POST', body: JSON.stringify({ token: tokenReset, password: dados.password }),
+    });
+    tokenReset = null;
+    history.replaceState({}, '', '/');
+    abrirAuth('login');
+    const erro = $('#auth-erro'); erro.textContent = r.message; erro.hidden = false;
+  } catch (e) {
+    const erro = $('#reset-erro'); erro.textContent = e.message; erro.hidden = false;
+  } finally { botao.disabled = false; }
+};
 $('#form-auth').onsubmit = async (ev) => {
   ev.preventDefault();
   const dados = Object.fromEntries(new FormData(ev.target));
@@ -253,8 +300,31 @@ async function tratarRetorno() {
 
 (async () => {
   ligarAcoes();
+  try { configPublica = await api('/api/config'); } catch { configPublica = { googleLogin: false, passwordReset: false }; }
+  const params = new URLSearchParams(location.search);
+  tokenReset = params.get('reset');
   try { usuario = (await api('/api/me')).user; } catch { usuario = null; }
   renderTopo();
+  if (tokenReset) {
+    abrirAuth('login');
+    $('#auth-titulo').textContent = 'Criar nova senha';
+    mostrarSubformAuth('reset');
+    return;
+  }
+  const authErro = params.get('auth_erro');
+  if (authErro) {
+    history.replaceState({}, '', '/');
+    abrirAuth('login');
+    const mensagens = {
+      google_estado_invalido: 'O login com Google expirou ou foi interrompido. Tente de novo.',
+      google_email_nao_verificado: 'Sua conta Google não tem e-mail verificado. Use o login por e-mail e senha.',
+      google_falhou: 'Não foi possível entrar com o Google agora. Tente de novo ou use e-mail e senha.',
+    };
+    const erro = $('#auth-erro');
+    erro.textContent = mensagens[authErro] || mensagens.google_falhou;
+    erro.hidden = false;
+    return;
+  }
   if (await tratarRetorno()) return;
   if (usuario) await entrarNoApp(); else mostrar('venda');
 })();

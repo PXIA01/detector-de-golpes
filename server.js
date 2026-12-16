@@ -28,6 +28,13 @@ const CONFIG = {
   // Atrás de proxy confiável (Railway/Render): use TRUST_PROXY=1 para o
   // rate-limit enxergar o IP real do cliente via X-Forwarded-For.
   trustProxy: process.env.TRUST_PROXY === '1',
+  // Login com Google (opcional): sem as duas variáveis, o botão some da tela
+  // e as rotas respondem erro claro — o login por e-mail/senha segue igual.
+  googleClientId: process.env.GOOGLE_CLIENT_ID || '',
+  googleClientSecret: process.env.GOOGLE_CLIENT_SECRET || '',
+  // Recuperação de senha por e-mail via Resend (opcional).
+  resendApiKey: process.env.RESEND_API_KEY || '',
+  emailFrom: process.env.EMAIL_FROM || '',
   vipPriceCents: 1490,
   vipDays: 30,
 };
@@ -36,6 +43,17 @@ if (CONFIG.publicUrl && !/^https?:\/\/[^/\s]+$/.test(CONFIG.publicUrl)) {
   console.warn('[aviso] PUBLIC_URL inválida (esperado https://dominio, sem caminho):', CONFIG.publicUrl);
   CONFIG.publicUrl = '';
 }
+const TEST_MODE = process.env.NODE_ENV === 'test';
+const GOOGLE_AUTH_URL = TEST_MODE && process.env.GOOGLE_AUTH_URL
+  ? process.env.GOOGLE_AUTH_URL : 'https://accounts.google.com/o/oauth2/v2/auth';
+const GOOGLE_TOKEN_URL = TEST_MODE && process.env.GOOGLE_TOKEN_URL
+  ? process.env.GOOGLE_TOKEN_URL : 'https://oauth2.googleapis.com/token';
+const GOOGLE_USERINFO_URL = TEST_MODE && process.env.GOOGLE_USERINFO_URL
+  ? process.env.GOOGLE_USERINFO_URL : 'https://openidconnect.googleapis.com/v1/userinfo';
+const RESEND_API_URL = TEST_MODE && process.env.RESEND_API_URL
+  ? process.env.RESEND_API_URL : 'https://api.resend.com/emails';
+const googleLoginEnabled = () => Boolean(CONFIG.googleClientId && CONFIG.googleClientSecret);
+const passwordResetEnabled = () => Boolean(CONFIG.resendApiKey && CONFIG.emailFrom);
 if (!CONFIG.sessionSecret) {
   CONFIG.sessionSecret = crypto.randomBytes(32).toString('hex');
   console.warn('[aviso] SESSION_SECRET não definido: sessões serão invalidadas a cada reinício. Defina em produção.');
@@ -51,7 +69,7 @@ const CREDIT_LABEL = { link: 'links', contact: 'contatos', screenshot: 'capturas
 let db = loadDb();
 let writeQueue = Promise.resolve();
 
-function emptyDb() { return { users: [], sessions: [], orders: [], analyses: [], reports: [] }; }
+function emptyDb() { return { users: [], sessions: [], orders: [], analyses: [], reports: [], passwordResetTokens: [] }; }
 function loadDb() {
   let raw;
   try { raw = fs.readFileSync(CONFIG.dataFile, 'utf8'); }
@@ -405,14 +423,48 @@ async function startSession(res, user) {
   db.sessions = db.sessions.filter((s) => s.expiresAt > now());
   db.sessions.push({ idHash: sha256(token), userId: user.id, expiresAt: now() + 30 * 24 * 3600 * 1000 });
   await saveDb();
-  res.setHeader('Set-Cookie',
+  const sessionCookie =
     `dg_session=${token}.${sign(token)}; HttpOnly; Path=/; Max-Age=${30 * 24 * 3600}; SameSite=Lax` +
-    (CONFIG.publicUrl.startsWith('https://') ? '; Secure' : ''));
+    (CONFIG.publicUrl.startsWith('https://') ? '; Secure' : '');
+  const existing = res.getHeader('Set-Cookie');
+  res.setHeader('Set-Cookie', existing ? [].concat(existing, sessionCookie) : sessionCookie);
 }
 function publicBase(req) {
   if (CONFIG.publicUrl) return CONFIG.publicUrl;
   const proto = req.headers['x-forwarded-proto'] || 'http';
   return `${proto}://${req.headers.host}`;
+}
+
+// ---------------------------------------------------------------- Google / recuperação
+const oauthStates = new Map(); // sha256(state) -> expira em (uso único, 10 min)
+function googleRedirectUri(req) { return publicBase(req) + '/api/auth/google/callback'; }
+function redirectAuthError(res, code) {
+  res.writeHead(302, { Location: '/?auth_erro=' + encodeURIComponent(code), 'Cache-Control': 'no-store' });
+  res.end();
+}
+async function sendPasswordResetEmail(email, resetUrl) {
+  if (!passwordResetEnabled()) {
+    console.warn('[auth] envio de e-mail de recuperação desativado (RESEND_API_KEY/EMAIL_FROM não configurados).');
+    return false;
+  }
+  const res = await fetch(RESEND_API_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + CONFIG.resendApiKey },
+    body: JSON.stringify({
+      from: CONFIG.emailFrom,
+      to: [email],
+      subject: 'Detector de Golpes — recuperar sua senha',
+      text: 'Você pediu para recuperar a senha do Detector de Golpes.\n\n' +
+        'Crie uma nova senha neste link (vale por 1 hora e só pode ser usado uma vez):\n' + resetUrl +
+        '\n\nSe não foi você, ignore este e-mail: sua senha continua a mesma.',
+      html: '<p>Você pediu para recuperar a senha do <strong>Detector de Golpes</strong>.</p>' +
+        '<p><a href="' + resetUrl + '">Criar uma nova senha</a> (o link vale por 1 hora e só pode ser usado uma vez).</p>' +
+        '<p>Se não foi você, ignore este e-mail: sua senha continua a mesma.</p>',
+    }),
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!res.ok) throw new Error('resend_status_' + res.status);
+  return true;
 }
 
 const MIME = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
@@ -467,6 +519,95 @@ async function handleApi(req, res, url) {
   const ip = clientIp(req);
 
   if (p === '/api/health') return sendJson(res, 200, { ok: true, service: 'detector-de-golpes' });
+
+  // Configuração pública da tela de login: só booleanos, nenhum segredo.
+  if (p === '/api/config' && req.method === 'GET') {
+    return sendJson(res, 200, { googleLogin: googleLoginEnabled(), passwordReset: passwordResetEnabled() });
+  }
+
+  // ------------------------------------------------ login com Google (OAuth 2.0)
+  if (p === '/api/auth/google' && req.method === 'GET') {
+    if (!googleLoginEnabled()) return sendJson(res, 503, { error: 'Login com Google não está ativado neste servidor.' });
+    if (rateLimited('google:' + ip, 30, 900e3)) return sendJson(res, 429, { error: 'Muitas tentativas. Aguarde alguns minutos.' });
+    const state = crypto.randomBytes(32).toString('hex');
+    for (const [k, exp] of oauthStates) if (exp <= now()) oauthStates.delete(k);
+    oauthStates.set(sha256(state), now() + 10 * 60 * 1000);
+    res.setHeader('Set-Cookie',
+      `dg_oauth_state=${state}.${sign(state)}; HttpOnly; Path=/api/auth/google; Max-Age=600; SameSite=Lax` +
+      (CONFIG.publicUrl.startsWith('https://') ? '; Secure' : ''));
+    const params = new URLSearchParams({
+      client_id: CONFIG.googleClientId,
+      redirect_uri: googleRedirectUri(req),
+      response_type: 'code',
+      scope: 'openid email profile',
+      state,
+      prompt: 'select_account',
+    });
+    res.writeHead(302, { Location: GOOGLE_AUTH_URL + '?' + params.toString(), 'Cache-Control': 'no-store' });
+    return res.end();
+  }
+  if (p === '/api/auth/google/callback' && req.method === 'GET') {
+    if (!googleLoginEnabled()) return sendJson(res, 503, { error: 'Login com Google não está ativado neste servidor.' });
+    const clearStateCookie = 'dg_oauth_state=; HttpOnly; Path=/api/auth/google; Max-Age=0; SameSite=Lax' +
+      (CONFIG.publicUrl.startsWith('https://') ? '; Secure' : '');
+    const fail = (code) => { res.setHeader('Set-Cookie', clearStateCookie); return redirectAuthError(res, code); };
+    const state = String(url.searchParams.get('state') || '');
+    const code = String(url.searchParams.get('code') || '');
+    const cookieState = String(parseCookies(req).dg_oauth_state || '');
+    const [cookieValue, cookieSig] = cookieState.split('.');
+    const stateExpiry = oauthStates.get(sha256(state));
+    oauthStates.delete(sha256(state)); // uso único, mesmo se falhar depois
+    if (!state || !code || cookieValue !== state || !cookieSig || !safeEqual(cookieSig, sign(state)) ||
+        !stateExpiry || stateExpiry <= now()) {
+      return fail('google_estado_invalido');
+    }
+    try {
+      const tokenRes = await fetch(GOOGLE_TOKEN_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          code,
+          client_id: CONFIG.googleClientId,
+          client_secret: CONFIG.googleClientSecret,
+          redirect_uri: googleRedirectUri(req),
+          grant_type: 'authorization_code',
+        }).toString(),
+        signal: AbortSignal.timeout(15000),
+      });
+      const tokenData = await tokenRes.json().catch(() => ({}));
+      if (!tokenRes.ok || !tokenData.access_token) return fail('google_falhou');
+      const infoRes = await fetch(GOOGLE_USERINFO_URL, {
+        headers: { Authorization: 'Bearer ' + tokenData.access_token },
+        signal: AbortSignal.timeout(15000),
+      });
+      const info = await infoRes.json().catch(() => ({}));
+      const email = String(info.email || '').trim().toLowerCase().slice(0, 254);
+      if (!infoRes.ok || !email || info.email_verified !== true) return fail('google_email_nao_verificado');
+      let user = db.users.find((u) => u.email === email);
+      if (user) {
+        // Mesma conta do e-mail/senha: só vincula o Google, saldo/plano intactos.
+        if (info.sub) user.googleId = String(info.sub);
+        if (!user.passwordHash) user.authProvider = 'google';
+      } else {
+        user = {
+          id: crypto.randomUUID(),
+          name: String(info.name || email.split('@')[0]).trim().slice(0, 80) || email.split('@')[0],
+          email, salt: null, passwordHash: null,
+          googleId: info.sub ? String(info.sub) : null, authProvider: 'google',
+          plan: 'free', balances: { ...QUOTAS.free }, vipExpiresAt: null, createdAt: now(),
+        };
+        db.users.push(user);
+      }
+      if (applyExpiry(user)) { /* saldo/plano atualizados abaixo na gravação da sessão */ }
+      res.setHeader('Set-Cookie', clearStateCookie);
+      await startSession(res, user); // grava o banco e define o cookie de sessão
+      res.writeHead(302, { Location: '/', 'Cache-Control': 'no-store' });
+      return res.end();
+    } catch (e) {
+      console.error('[auth] login com Google falhou:', e.message); // nunca loga código/token/segredo
+      return fail('google_falhou');
+    }
+  }
 
   // CSRF: rotas que mudam estado (exceto webhook, que não usa cookie) só
   // aceitam JSON e, quando o navegador manda Origin, ela tem que ser a nossa.
@@ -552,10 +693,15 @@ async function handleApi(req, res, url) {
     const user = db.users.find((u) => u.email === email);
     // Hash fictício quando o e-mail não existe: mesmo tempo de resposta,
     // sem revelar se a conta existe.
-    const salt = user ? user.salt : '00000000000000000000000000000000';
-    const expected = user ? user.passwordHash : '0'.repeat(128);
-    const ok = Boolean(user) && safeEqual(hashPassword(password, salt), expected);
-    if (!ok) return sendJson(res, 401, { error: 'E-mail ou senha incorretos.' });
+    const salt = user && user.salt ? user.salt : '00000000000000000000000000000000';
+    const expected = user && user.passwordHash ? user.passwordHash : '0'.repeat(128);
+    const ok = Boolean(user && user.passwordHash) && safeEqual(hashPassword(password, salt), expected);
+    if (!ok) {
+      if (user && !user.passwordHash) {
+        return sendJson(res, 401, { error: 'Esta conta foi criada com o Google e ainda não tem senha. Entre com o Google ou use "Esqueci minha senha" para definir uma senha.' });
+      }
+      return sendJson(res, 401, { error: 'E-mail ou senha incorretos.' });
+    }
     if (applyExpiry(user)) await saveDb();
     await startSession(res, user);
     return sendJson(res, 200, { user: publicUser(user) });
@@ -568,6 +714,54 @@ async function handleApi(req, res, url) {
     res.setHeader('Set-Cookie', 'dg_session=; HttpOnly; Path=/; Max-Age=0; SameSite=Lax' +
       (CONFIG.publicUrl.startsWith('https://') ? '; Secure' : ''));
     return sendJson(res, 200, { ok: true });
+  }
+
+  // ------------------------------------------------ recuperação de senha
+  if (p === '/api/auth/forgot' && req.method === 'POST') {
+    const body = await readBody(req);
+    const email = String(body.email || '').trim().toLowerCase().slice(0, 254);
+    if (rateLimited('forgot:ip:' + ip, 10, 3600e3) ||
+        (email && rateLimited('forgot:email:' + sha256(email), 5, 3600e3))) {
+      return sendJson(res, 429, { error: 'Muitas tentativas. Aguarde um pouco.' });
+    }
+    // Resposta sempre igual, exista conta ou não: não revela quem é cliente.
+    const generic = { ok: true, message: 'Se o e-mail tiver conta, enviamos o link de recuperação. Confira sua caixa de entrada e o spam.' };
+    const user = db.users.find((u) => u.email === email);
+    if (!user) return sendJson(res, 200, generic);
+    const token = crypto.randomBytes(32).toString('base64url');
+    db.passwordResetTokens = db.passwordResetTokens.filter((t) => t.userId !== user.id && t.expiresAt > now());
+    db.passwordResetTokens.push({
+      id: crypto.randomUUID(), userId: user.id, tokenHash: sha256(token),
+      expiresAt: now() + 3600e3, usedAt: null, createdAt: now(),
+    });
+    await saveDb();
+    const resetUrl = publicBase(req) + '/?reset=' + encodeURIComponent(token);
+    // Envio fora do caminho da resposta: tempo igual para e-mail com/sem conta.
+    sendPasswordResetEmail(user.email, resetUrl)
+      .catch((e) => console.error('[auth] falha ao enviar e-mail de recuperação:', e.message));
+    return sendJson(res, 200, generic);
+  }
+  if (p === '/api/auth/reset' && req.method === 'POST') {
+    if (rateLimited('reset:' + ip, 20, 900e3)) return sendJson(res, 429, { error: 'Muitas tentativas. Aguarde alguns minutos.' });
+    const body = await readBody(req);
+    const token = String(body.token || '');
+    const password = String(body.password || body.novaSenha || '');
+    if (password.length < 8 || password.length > 128) {
+      return sendJson(res, 400, { error: 'A nova senha precisa ter de 8 a 128 caracteres.' });
+    }
+    const record = token ? db.passwordResetTokens.find((t) => t.tokenHash === sha256(token)) : null;
+    if (!record || record.usedAt || record.expiresAt <= now()) {
+      return sendJson(res, 400, { error: 'Link inválido ou expirado. Peça um novo em "Esqueci minha senha".' });
+    }
+    const user = db.users.find((u) => u.id === record.userId);
+    if (!user) return sendJson(res, 400, { error: 'Link inválido ou expirado. Peça um novo em "Esqueci minha senha".' });
+    user.salt = crypto.randomBytes(16).toString('hex');
+    user.passwordHash = hashPassword(password, user.salt);
+    record.usedAt = now();
+    db.passwordResetTokens = db.passwordResetTokens.filter((t) => t.userId !== user.id);
+    db.sessions = db.sessions.filter((s) => s.userId !== user.id); // derruba sessões antigas
+    await saveDb();
+    return sendJson(res, 200, { ok: true, message: 'Senha alterada. Faça login com a nova senha.' });
   }
 
   // ------------------------------------------------ rotas com login

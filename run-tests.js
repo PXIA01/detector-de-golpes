@@ -24,12 +24,14 @@ let mockAmount = 1490;      // controla o valor confirmado
 let mockDelayMs = 0;        // atrasa o payment_check (teste de corrida)
 let paymentCheckCalls = 0;
 const mockCalls = [];
+const resendEmails = [];
 const mock = http.createServer((req, res) => {
   let raw = '';
   req.on('data', (c) => raw += c);
   req.on('end', () => {
-    const body = JSON.parse(raw || '{}');
-    mockCalls.push({ url: req.url, body });
+    let body = {};
+    try { body = JSON.parse(raw || '{}'); } catch { body = Object.fromEntries(new URLSearchParams(raw)); }
+    mockCalls.push({ url: req.url, body, headers: req.headers });
     res.setHeader('Content-Type', 'application/json');
     if (req.url === '/links') {
       return res.end(JSON.stringify({ url: 'https://checkout.exemplo/pagar/' + body.order_nsu, slug: 'slug-' + body.order_nsu }));
@@ -41,6 +43,23 @@ const mock = http.createServer((req, res) => {
         paid_amount: mockPaid ? mockAmount : 0, installments: 1, capture_method: 'pix',
       }));
       return mockDelayMs ? setTimeout(responder, mockDelayMs) : responder();
+    }
+    if (req.url === '/google/token') {
+      // access_token = code, para o userinfo saber qual cenário devolver
+      return res.end(JSON.stringify({ access_token: body.code, token_type: 'Bearer', expires_in: 3600 }));
+    }
+    if (req.url === '/google/userinfo') {
+      const code = String(req.headers.authorization || '').replace('Bearer ', '');
+      const perfis = {
+        'code-novo': { sub: 'google-1', email: 'google-novo@exemplo.com', email_verified: true, name: 'Google Novo' },
+        'code-existente': { sub: 'google-2', email: 'teste@exemplo.com', email_verified: true, name: 'Cliente Teste' },
+        'code-naoverificado': { sub: 'google-3', email: 'sem-verificar@exemplo.com', email_verified: false, name: 'Sem Verificar' },
+      };
+      return res.end(JSON.stringify(perfis[code] || {}));
+    }
+    if (req.url === '/resend/emails') {
+      resendEmails.push(body);
+      return res.end(JSON.stringify({ id: 'email-mock-' + resendEmails.length }));
     }
     res.statusCode = 404; res.end('{}');
   });
@@ -73,6 +92,9 @@ async function main() {
     INFINITEPAY_API_BASE: `http://127.0.0.1:${mockPort}`,
     SESSION_SECRET: 'segredo-de-teste-local',
     DATA_FILE: dataFile,
+    NODE_ENV: 'test',
+    GOOGLE_CLIENT_ID: '', GOOGLE_CLIENT_SECRET: '',
+    RESEND_API_KEY: '', EMAIL_FROM: '',
   };
   let app = await startApp(env);
 
@@ -295,6 +317,156 @@ async function main() {
     r.data.analysis.score === 5 && !sinalCompartilhado(r.data) &&
     r.data.analysis.sharedReports.length === 0,
     JSON.stringify(r.data.analysis.signals));
+
+  console.log('== login com Google e recuperação de senha ==');
+  r = await req('GET', '/api/config', undefined, false);
+  check('config sem variáveis: google e recuperação desativados',
+    r.status === 200 && r.data.googleLogin === false && r.data.passwordReset === false, JSON.stringify(r.data));
+  res = await fetch(base + '/api/auth/google', { redirect: 'manual' });
+  check('rota Google desativada responde erro claro (503)', res.status === 503, 'status=' + res.status);
+  const forgotExistente = await req('POST', '/api/auth/forgot', { email: 'teste@exemplo.com' }, false);
+  const forgotInexistente = await req('POST', '/api/auth/forgot', { email: 'ninguem@exemplo.com' }, false);
+  check('forgot sempre genérico (existente = inexistente)',
+    forgotExistente.status === 200 && forgotInexistente.status === 200 &&
+    forgotExistente.data.message === forgotInexistente.data.message &&
+    forgotExistente.data.message.includes('Se o e-mail tiver conta'));
+  r = await req('POST', '/api/auth/reset', { token: 'token-invalido', password: 'nova-senha-123' }, false);
+  check('reset com token inválido retorna 400', r.status === 400);
+
+  // reinicia com Google + Resend apontando para os mocks locais
+  app.kill();
+  await new Promise((r2) => setTimeout(r2, 300));
+  const envAuth = {
+    ...env,
+    GOOGLE_CLIENT_ID: 'client-id-de-teste', GOOGLE_CLIENT_SECRET: 'client-secret-de-teste',
+    GOOGLE_AUTH_URL: `http://127.0.0.1:${mockPort}/google/auth`,
+    GOOGLE_TOKEN_URL: `http://127.0.0.1:${mockPort}/google/token`,
+    GOOGLE_USERINFO_URL: `http://127.0.0.1:${mockPort}/google/userinfo`,
+    RESEND_API_KEY: 're_chave-de-teste', EMAIL_FROM: 'Detector <oi@exemplo.com>',
+    RESEND_API_URL: `http://127.0.0.1:${mockPort}/resend/emails`,
+  };
+  app = await startApp(envAuth);
+  r = await req('GET', '/api/config', undefined, false);
+  check('config com variáveis: google e recuperação ativados',
+    r.data.googleLogin === true && r.data.passwordReset === true, JSON.stringify(r.data));
+
+  async function googleFlow(code, stateForcado) {
+    const inicio = await fetch(base + '/api/auth/google', { redirect: 'manual' });
+    const destino = new URL(inicio.headers.get('location'));
+    const state = stateForcado || destino.searchParams.get('state');
+    const cookieState = (inicio.headers.getSetCookie()[0] || '').split(';')[0];
+    const callback = await fetch(
+      `${base}/api/auth/google/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
+      { redirect: 'manual', headers: { Cookie: cookieState } });
+    const cookies = callback.headers.getSetCookie();
+    const sessao = (cookies.find((c) => c.startsWith('dg_session=')) || '').split(';')[0];
+    return { inicio, destino, callback, sessao };
+  }
+  let fluxo = await googleFlow('code-novo');
+  check('redirect Google com client_id, redirect_uri, escopos e state',
+    fluxo.destino.origin + fluxo.destino.pathname === `http://127.0.0.1:${mockPort}/google/auth` &&
+    fluxo.destino.searchParams.get('client_id') === 'client-id-de-teste' &&
+    fluxo.destino.searchParams.get('redirect_uri') === base + '/api/auth/google/callback' &&
+    fluxo.destino.searchParams.get('scope') === 'openid email profile' &&
+    Boolean(fluxo.destino.searchParams.get('state')));
+  check('callback Google cria conta e redireciona logado',
+    fluxo.callback.status === 302 && fluxo.callback.headers.get('location') === '/' && Boolean(fluxo.sessao));
+  r = await reqAs(fluxo.sessao, 'GET', '/api/me');
+  check('conta nova via Google nasce Free 10/5/5',
+    r.data.user.email === 'google-novo@exemplo.com' && r.data.user.plan === 'free' &&
+    r.data.user.balances.link === 10 && r.data.user.balances.contact === 5 && r.data.user.balances.screenshot === 5,
+    JSON.stringify(r.data.user));
+  const tokenCall = mockCalls.find((c) => c.url === '/google/token');
+  check('troca de código usa authorization_code e o mesmo redirect_uri',
+    tokenCall.body.grant_type === 'authorization_code' &&
+    tokenCall.body.redirect_uri === base + '/api/auth/google/callback');
+  r = await req('POST', '/api/auth/login', { email: 'google-novo@exemplo.com', password: 'qualquer-senha' }, false);
+  check('conta só-Google no login por senha recebe orientação clara',
+    r.status === 401 && r.data.error.includes('criada com o Google'), JSON.stringify(r.data));
+
+  fluxo = await googleFlow('code-existente');
+  r = await reqAs(fluxo.sessao, 'GET', '/api/me');
+  check('Google com e-mail existente entra na mesma conta (VIP preservado)',
+    r.data.user.email === 'teste@exemplo.com' && r.data.user.plan === 'vip', JSON.stringify(r.data.user));
+
+  fluxo = await googleFlow('code-naoverificado');
+  check('e-mail Google não verificado é rejeitado sem sessão',
+    fluxo.callback.status === 302 &&
+    fluxo.callback.headers.get('location').includes('auth_erro=google_email_nao_verificado') && !fluxo.sessao);
+  fluxo = await googleFlow('code-novo', 'state-errado');
+  check('state inválido é rejeitado sem sessão',
+    fluxo.callback.status === 302 &&
+    fluxo.callback.headers.get('location').includes('auth_erro=google_estado_invalido') && !fluxo.sessao);
+
+  async function esperarEmail(para) {
+    for (let i = 0; i < 40; i++) {
+      const achado = resendEmails.find((e) => (e.to || []).includes(para));
+      if (achado) return achado;
+      await new Promise((r2) => setTimeout(r2, 100));
+    }
+    return null;
+  }
+  const tokenDoEmail = (email) => (String(email.text).match(/reset=([A-Za-z0-9_-]+)/) || [])[1];
+
+  const contaReset = await reqAs('', 'POST', '/api/auth/register',
+    { name: 'Reset Teste', email: 'reset@exemplo.com', password: 'senha-antiga-123' });
+  const sessaoAntiga = contaReset.cookie;
+  const emailsAntes = resendEmails.length;
+  r = await req('POST', '/api/auth/forgot', { email: 'reset@exemplo.com' }, false);
+  check('forgot de conta existente responde genérico', r.status === 200 && r.data.message.includes('Se o e-mail tiver conta'));
+  const emailReset = await esperarEmail('reset@exemplo.com');
+  check('e-mail de recuperação enviado via Resend com link ?reset=',
+    Boolean(emailReset) && emailReset.from === 'Detector <oi@exemplo.com>' &&
+    emailReset.text.includes(base + '/?reset='), JSON.stringify(emailReset));
+  const tokenReset = tokenDoEmail(emailReset);
+  r = await req('POST', '/api/auth/forgot', { email: 'ninguem2@exemplo.com' }, false);
+  await new Promise((r2) => setTimeout(r2, 300));
+  check('forgot de e-mail inexistente não envia e-mail',
+    r.status === 200 && resendEmails.length === emailsAntes + 1);
+  r = await req('POST', '/api/auth/reset', { token: tokenReset, password: 'curta' }, false);
+  check('reset com senha curta retorna 400 sem consumir o token', r.status === 400);
+  r = await req('POST', '/api/auth/reset', { token: tokenReset, novaSenha: 'senha-nova-456' }, false);
+  check('reset troca a senha', r.status === 200 && r.data.ok === true, JSON.stringify(r.data));
+  r = await reqAs(sessaoAntiga, 'GET', '/api/me');
+  check('reset derruba as sessões antigas', r.status === 401);
+  r = await req('POST', '/api/auth/login', { email: 'reset@exemplo.com', password: 'senha-antiga-123' }, false);
+  check('senha antiga deixa de funcionar', r.status === 401);
+  r = await req('POST', '/api/auth/login', { email: 'reset@exemplo.com', password: 'senha-nova-456' }, false);
+  check('login com a nova senha funciona', r.status === 200);
+  r = await req('POST', '/api/auth/reset', { token: tokenReset, password: 'outra-senha-789' }, false);
+  check('token de recuperação é de uso único', r.status === 400);
+
+  // conta só-Google define senha pela recuperação
+  await req('POST', '/api/auth/forgot', { email: 'google-novo@exemplo.com' }, false);
+  const emailGoogle = await esperarEmail('google-novo@exemplo.com');
+  r = await req('POST', '/api/auth/reset',
+    { token: tokenDoEmail(emailGoogle), password: 'senha-do-google-1' }, false);
+  check('conta Google define senha pela recuperação', r.status === 200);
+  r = await req('POST', '/api/auth/login', { email: 'google-novo@exemplo.com', password: 'senha-do-google-1' }, false);
+  check('depois disso entra também por e-mail/senha', r.status === 200);
+
+  // token expirado: envelhece o registro no banco e reinicia
+  await req('POST', '/api/auth/forgot', { email: 'reset@exemplo.com' }, false);
+  let emailExpirado = null;
+  for (let i = 0; i < 40 && !emailExpirado; i++) {
+    const lista = resendEmails.filter((e) => (e.to || []).includes('reset@exemplo.com'));
+    if (lista.length >= 2) emailExpirado = lista[lista.length - 1];
+    else await new Promise((r2) => setTimeout(r2, 100));
+  }
+  const tokenExpirado = tokenDoEmail(emailExpirado);
+  await new Promise((r2) => setTimeout(r2, 300));
+  app.kill();
+  await new Promise((r2) => setTimeout(r2, 300));
+  const dbReset = JSON.parse(fs.readFileSync(dataFile, 'utf8'));
+  check('banco guarda só o hash do token, nunca o token puro',
+    dbReset.passwordResetTokens.length >= 1 &&
+    !JSON.stringify(dbReset.passwordResetTokens).includes(tokenExpirado));
+  for (const t of dbReset.passwordResetTokens) t.expiresAt = Date.now() - 1000;
+  fs.writeFileSync(dataFile, JSON.stringify(dbReset));
+  app = await startApp(envAuth);
+  r = await req('POST', '/api/auth/reset', { token: tokenExpirado, password: 'senha-tardia-123' }, false);
+  check('token expirado é rejeitado', r.status === 400 && r.data.error.includes('expirado'), JSON.stringify(r.data));
+
 
   console.log('== webhook simultâneo ativa uma vez só ==');
   cookie = '';
